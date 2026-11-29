@@ -7,3 +7,4 @@ def get_initial_facing(start: tuple[int, int], width: int, height: int) -> int:
     if sy == height - 1:
         return 0  # Bottom wall -> face North
     return 1      # Left wall -> face East
+#eeeeeeeeeeeeeeee
