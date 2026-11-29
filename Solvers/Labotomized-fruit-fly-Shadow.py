@@ -1,18 +1,45 @@
 import json
-import math
 import random
 import sys
+from array import array
 from pathlib import Path
 from c_package.c_maze import BitMaze, SolverResult
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 MAZE_FILE = PROJECT_ROOT / "maze.json"
 
-# Directions ordered clockwise: 0=North, 1=East, 2=South, 3=West
+# Direction vectors: 0=North, 1=East, 2=South, 3=West
 DIRS = ((0, -1), (1, 0), (0, 1), (-1, 0))
+# Separate X/Y components for faster access (avoids tuple indexing)
+DIRS_X = (0, 1, 0, -1)
+DIRS_Y = (-1, 0, 1, 0)
 
-def get_initial_facing(start: tuple[int, int], width: int, height: int) -> int:
-    sx, sy = start
+# --- Neural Circuit Parameters (Drosophila-inspired Central Complex model) ---
+SEED = 42                    # Fixed RNG seed for reproducibility
+W_SENSOR_EPG = 1.45          # Sensory input weight to EPG (compass) neurons
+W_GOAL_EPG = 0.45            # Goal gradient weight to EPG neurons
+W_EPG_PFL3 = 1.20            # EPG to PFL3 (steering) weight
+W_LAT = -0.65                # Lateral inhibition (GABAergic, winner-take-all)
+W_PFL3_DN = 1.40             # PFL3 to descending motor neuron weight
+W_MEM_INHIB = -1.10          # Memory/aversive habituation weight
+TAU = 0.82                   # Membrane leak factor (LIF time constant)
+V_THRESH = 1.0               # Firing threshold for spiking neurons
+TICKS = 12                   # Number of simulation ticks per decision
+NOISE = 0.08                 # Neural noise range (+/-) for stochasticity
+TIE_BREAK = 0.05             # Random tie-breaker for final decision
+VISIT_WEIGHT = 2.5           # Penalty multiplier for revisiting cells
+DEAD_END_THRESH = 1          # Threshold for marking dead ends (<= 1 open exit)
+
+# Global RNG instance (seeded for deterministic behavior)
+rng = random.Random(SEED)
+rand_uniform = rng.uniform  # Bound locally for speed
+
+
+def get_initial_facing(sx: int, sy: int, width: int, height: int) -> int:
+    """
+    Determine initial facing direction based on which outer wall the start is on.
+    The agent starts facing INTO the maze from the entrance.
+    """
     if sy == 0:
         return 2  # Top wall -> face South
     if sx == width - 1:
@@ -21,133 +48,134 @@ def get_initial_facing(start: tuple[int, int], width: int, height: int) -> int:
         return 0  # Bottom wall -> face North
     return 1      # Left wall -> face East
 
-class DrosophilaSteeringCircuit:
+
+def decide_turn_inline(
+    o0: bool, o1: bool, o2: bool,
+    g0: float, g1: float, g2: float,
+    p0: float, p1: float, p2: float,
+) -> tuple[int, int]:
     """
-    Spiking Leaky Integrate-and-Fire (LIF) model based on the Drosophila
-    Central Complex (CX) navigation & steering connectome:
-      - Sensory Mechanoreceptors (Antennae): detect open corridors
-      - EPG (Ellipsoid Body Compass Neurons): encode heading & food-odor gradient
-      - PFL3 (Fan-shaped Body Steering Neurons): compare heading vs. goal & open paths
-      - DNa01 / DNa02 (Descending Motor Neurons): trigger Left, Straight, or Right turns
+    Inline spiking neural network decision function.
+    
+    Simulates a 3-layer Leaky Integrate-and-Fire (LIF) network inspired by
+    Drosophila Central Complex (CX) navigation circuitry:
+    
+    Layer 1 (EPG - Ellipsoid Body Compass Neurons):
+      - Encodes heading direction and goal gradient
+      - Receives sensory input (open corridors) + goal bias + memory penalty
+      - 3 units corresponding to Left, Forward, Right relative directions
+    
+    Layer 2 (PFL3 - Fan-shaped Body Steering Neurons):
+      - Compares EPG activity across directions
+      - Implements winner-take-all via lateral inhibition (W_LAT)
+      - Outputs steering command strength
+    
+    Layer 3 (DNa01/DNa02 - Descending Motor Neurons):
+      - Integrates PFL3 output over time
+      - Spike count determines turn preference
+    
+    Returns: (turn_direction, neural_operations_count)
+      turn_direction: -1=left, 0=straight, 1=right, 2=U-turn
     """
-    def __init__(self, seed: int = 42):
-        self.rng = random.Random(seed)
-        self.w_sensor_to_epg = 1.45    # Open corridor excites corresponding compass sector
-        self.w_goal_to_epg = 0.45      # Chemosensory food-odor gradient bias
-        self.w_epg_to_pfl3 = 1.20      # Compass drives steering layer
-        self.w_lateral_inhib = -0.65   # GABAergic ring inhibition (winner-take-all)
-        self.w_pfl3_to_dn = 1.40       # Steering neurons excite descending motor neurons
-        self.w_memory_inhib = -1.10    # Mushroom Body aversive habituation memory
+    open_count = o0 + o1 + o2
 
-        # LIF membrane parameters
-        self.tau = 0.82                # Membrane leak factor
-        self.v_thresh = 1.0            # Action potential firing threshold
+    # Dead end or all forward paths sealed: immediate 180-degree U-turn
+    if open_count == 0:
+        return 2, TICKS * 9
 
-    def decide_turn(
-        self,
-        open_dirs: tuple[bool, bool, bool],
-        goal_scores: tuple[float, float, float],
-        visit_penalties: tuple[float, float, float],
-    ):
-        o0, o1, o2 = open_dirs
-        open_count = o0 + o1 + o2
-
-        # Dead end or all forward paths sealed: immediate 180-degree U-turn
-        if open_count == 0:
-            return 2, 75
-
-        # Forced 1-way hallway or bend: only 1 EPG sector receives input
-        if open_count == 1:
-            if o0:
-                return -1, 75
-            return (0 if o1 else 1), 75
-
-        # Junction (2 or 3 open paths): run unrolled LIF spiking competition
-        tau = self.tau
-        v_thresh = self.v_thresh
-        w_epg_pfl3 = self.w_epg_to_pfl3
-        w_lat = self.w_lateral_inhib
-        w_pfl3_dn = self.w_pfl3_to_dn
-        rand_uniform = self.rng.uniform
-
-        base0 = (self.w_sensor_to_epg + self.w_goal_to_epg * goal_scores[0] + self.w_memory_inhib * visit_penalties[0]) if o0 else 0.0
-        base1 = (self.w_sensor_to_epg + self.w_goal_to_epg * goal_scores[1] + self.w_memory_inhib * visit_penalties[1]) if o1 else 0.0
-        base2 = (self.w_sensor_to_epg + self.w_goal_to_epg * goal_scores[2] + self.w_memory_inhib * visit_penalties[2]) if o2 else 0.0
-
-        ve0 = ve1 = ve2 = 0.0
-        vp0 = vp1 = vp2 = 0.0
-        vd0 = vd1 = vd2 = 0.0
-        s0 = s1 = s2 = 0
-
-        ticks = 12
-        for _ in range(ticks):
-            es0 = es1 = es2 = 0
-            if o0:
-                ve0 = tau * ve0 + base0 + rand_uniform(-0.08, 0.08)
-                if ve0 >= v_thresh:
-                    es0 = 1
-                    ve0 = 0.0
-            if o1:
-                ve1 = tau * ve1 + base1 + rand_uniform(-0.08, 0.08)
-                if ve1 >= v_thresh:
-                    es1 = 1
-                    ve1 = 0.0
-            if o2:
-                ve2 = tau * ve2 + base2 + rand_uniform(-0.08, 0.08)
-                if ve2 >= v_thresh:
-                    es2 = 1
-                    ve2 = 0.0
-
-            ps0 = ps1 = ps2 = 0
-            vp0 = tau * vp0 + w_epg_pfl3 * es0 + w_lat * (es1 + es2)
-            if vp0 >= v_thresh:
-                ps0 = 1
-                vp0 = 0.0
-
-            vp1 = tau * vp1 + w_epg_pfl3 * es1 + w_lat * (es0 + es2)
-            if vp1 >= v_thresh:
-                ps1 = 1
-                vp1 = 0.0
-
-            vp2 = tau * vp2 + w_epg_pfl3 * es2 + w_lat * (es0 + es1)
-            if vp2 >= v_thresh:
-                ps2 = 1
-                vp2 = 0.0
-
-            vd0 = tau * vd0 + w_pfl3_dn * ps0
-            if vd0 >= v_thresh:
-                s0 += 1
-                vd0 = 0.0
-
-            vd1 = tau * vd1 + w_pfl3_dn * ps1
-            if vd1 >= v_thresh:
-                s1 += 1
-                vd1 = 0.0
-
-            vd2 = tau * vd2 + w_pfl3_dn * ps2
-            if vd2 >= v_thresh:
-                s2 += 1
-                vd2 = 0.0
-
-        best_turn = 0
-        best_score = -1e9
+    # Forced 1-way hallway or bend: only 1 EPG sector receives input
+    if open_count == 1:
         if o0:
-            sc = s0 + vd0 + rand_uniform(0.0, 0.05)
-            if sc > best_score:
-                best_score = sc
-                best_turn = -1
-        if o1:
-            sc = s1 + vd1 + rand_uniform(0.0, 0.05)
-            if sc > best_score:
-                best_score = sc
-                best_turn = 0
-        if o2:
-            sc = s2 + vd2 + rand_uniform(0.0, 0.05)
-            if sc > best_score:
-                best_score = sc
-                best_turn = 1
+            return -1, TICKS * 9
+        return (0 if o1 else 1), TICKS * 9
 
-        return best_turn, ticks * 9
+    # Junction (2 or 3 open paths): run unrolled LIF spiking competition
+    # Compute base input currents for each EPG unit
+    base0 = (W_SENSOR_EPG + W_GOAL_EPG * g0 + W_MEM_INHIB * p0) if o0 else 0.0
+    base1 = (W_SENSOR_EPG + W_GOAL_EPG * g1 + W_MEM_INHIB * p1) if o1 else 0.0
+    base2 = (W_SENSOR_EPG + W_GOAL_EPG * g2 + W_MEM_INHIB * p2) if o2 else 0.0
+
+    # Membrane potentials for 3 layers x 3 directions
+    ve0 = ve1 = ve2 = 0.0  # EPG layer
+    vp0 = vp1 = vp2 = 0.0  # PFL3 layer
+    vd0 = vd1 = vd2 = 0.0  # DN layer
+    s0 = s1 = s2 = 0       # Spike counters for DN layer
+
+    # Unrolled simulation loop (12 ticks per decision)
+    for _ in range(TICKS):
+        # --- EPG Layer: Leaky Integrate-and-Fire ---
+        es0 = es1 = es2 = 0  # EPG spike outputs
+        if o0:
+            ve0 = TAU * ve0 + base0 + rand_uniform(-NOISE, NOISE)
+            if ve0 >= V_THRESH:
+                es0 = 1
+                ve0 = 0.0
+        if o1:
+            ve1 = TAU * ve1 + base1 + rand_uniform(-NOISE, NOISE)
+            if ve1 >= V_THRESH:
+                es1 = 1
+                ve1 = 0.0
+        if o2:
+            ve2 = TAU * ve2 + base2 + rand_uniform(-NOISE, NOISE)
+            if ve2 >= V_THRESH:
+                es2 = 1
+                ve2 = 0.0
+
+        # --- PFL3 Layer: Steering with Lateral Inhibition ---
+        ps0 = ps1 = ps2 = 0  # PFL3 spike outputs
+        # Each PFL3 unit gets excitatory input from corresponding EPG
+        # and inhibitory input from the other two EPG units (winner-take-all)
+        vp0 = TAU * vp0 + W_EPG_PFL3 * es0 + W_LAT * (es1 + es2)
+        if vp0 >= V_THRESH:
+            ps0 = 1
+            vp0 = 0.0
+
+        vp1 = TAU * vp1 + W_EPG_PFL3 * es1 + W_LAT * (es0 + es2)
+        if vp1 >= V_THRESH:
+            ps1 = 1
+            vp1 = 0.0
+
+        vp2 = TAU * vp2 + W_EPG_PFL3 * es2 + W_LAT * (es0 + es1)
+        if vp2 >= V_THRESH:
+            ps2 = 1
+            vp2 = 0.0
+
+        # --- DN Layer: Motor Command Integration ---
+        vd0 = TAU * vd0 + W_PFL3_DN * ps0
+        if vd0 >= V_THRESH:
+            s0 += 1
+            vd0 = 0.0
+
+        vd1 = TAU * vd1 + W_PFL3_DN * ps1
+        if vd1 >= V_THRESH:
+            s1 += 1
+            vd1 = 0.0
+
+        vd2 = TAU * vd2 + W_PFL3_DN * ps2
+        if vd2 >= V_THRESH:
+            s2 += 1
+            vd2 = 0.0
+
+    # Final decision: pick direction with highest spike count + residual potential
+    best_turn = 0
+    best_score = -1e9
+    if o0:
+        sc = s0 + vd0 + rand_uniform(0.0, TIE_BREAK)
+        if sc > best_score:
+            best_score = sc
+            best_turn = -1
+    if o1:
+        sc = s1 + vd1 + rand_uniform(0.0, TIE_BREAK)
+        if sc > best_score:
+            best_score = sc
+            best_turn = 0
+    if o2:
+        sc = s2 + vd2 + rand_uniform(0.0, TIE_BREAK)
+        if sc > best_score:
+            best_score = sc
+            best_turn = 1
+
+    return best_turn, TICKS * 9
 
 
 def solve_fruitfly(
@@ -155,12 +183,75 @@ def solve_fruitfly(
     output_dir: str | Path = PROJECT_ROOT / "results",
     chunk_size: int = 50_000,
 ) -> SolverResult:
+    """
+    Lobotomized Fruit Fly (Shadow) solver.
+    
+    Bio-inspired navigation using a spiking neural network model of the
+    Drosophila Central Complex (CX). The agent makes local decisions at each
+    junction based on:
+    
+    1. Sensory input: Which directions are open (not walls)
+    2. Goal gradient: Euclidean distance change toward the end (squared distance)
+    3. Memory/habituation: Penalty for revisiting cells (prevents loops)
+    4. Dead-end detection: Marks cells with <=1 open exit to avoid re-entry
+    
+    The neural circuit runs a 12-tick LIF simulation at each junction to
+    produce a stochastic turn decision (Left/Straight/Right/U-turn).
+    
+    Advantages:
+    - Goal-directed (unlike wall followers)
+    - Avoids loops via memory (unlike random walk)
+    - Local computation only (scales to large mazes)
+    - No global map or frontier needed (low memory)
+    
+    Trade-offs:
+    - Not guaranteed optimal (stochastic, local decisions)
+    - Neural overhead per junction (12 ticks * 3 directions)
+    - Performance degrades in highly fragmented mazes (difficulty > 5)
+    """
     start = maze.start
     height = len(maze)
     width = len(maze[0])
     end = maze.end
     ex, ey = end
     sx, sy = start
+
+    total_cells = width * height
+    max_path_len = total_cells * 2
+    # Pre-allocate path arrays (avoid list append overhead)
+    path_x = array('i', [0]) * max_path_len
+    path_y = array('i', [0]) * max_path_len
+    path_len = 0
+
+    # Visit counts: unsigned short array (0-65535), indexed by cell index
+    visit_counts = array('H', [0]) * total_cells
+    # Dead-end bitfield: 1 bit per cell, packed into 32-bit ints
+    dead_ends = array('I', [0]) * ((total_cells + 31) >> 5)
+
+    def idx(x: int, y: int) -> int:
+        """Convert (x, y) to flat array index."""
+        return y * width + x
+
+    def visit_get(x: int, y: int) -> int:
+        """Get visit count for cell."""
+        return visit_counts[idx(x, y)]
+
+    def visit_inc(x: int, y: int) -> None:
+        """Increment visit count (saturating at 65535)."""
+        i = idx(x, y)
+        v = visit_counts[i] + 1
+        if v < 65535:
+            visit_counts[i] = v
+
+    def dead_get(x: int, y: int) -> bool:
+        """Check if cell is marked as dead end."""
+        i = idx(x, y)
+        return (dead_ends[i >> 5] >> (i & 31)) & 1
+
+    def dead_set(x: int, y: int) -> None:
+        """Mark cell as dead end."""
+        i = idx(x, y)
+        dead_ends[i >> 5] |= (1 << (i & 31))
 
     with SolverResult(
         algorithm="Lobotomized Fruit Fly (Shadow)",
@@ -170,83 +261,139 @@ def solve_fruitfly(
         prefix="fruitfly",
         chunk_size=chunk_size,
     ) as result:
-        fly_brain = DrosophilaSteeringCircuit()
-        x, y = start
-        facing = get_initial_facing(start, width, height)
-        path = [(x, y)]
+        x, y = sx, sy
+        facing = get_initial_facing(sx, sy, width, height)
+
+        # Record starting position
+        path_x[path_len] = x
+        path_y[path_len] = y
+        path_len += 1
         result.record_search(x, y)
+        visit_inc(x, y)
 
-        visit_counts = {(x, y): 1}
-        dead_ends = set()
-        hypot = math.hypot
+        # Cache row views to avoid repeated maze[y][x] lookups
+        cur_y = -1
+        row = up_row = down_row = None
 
+        # Main navigation loop
         while (x, y) != end:
             result.operations += 1
 
-            active_exits = 0
-            if y > 0 and maze[y - 1][x] != 1 and (x, y - 1) not in dead_ends:
-                active_exits += 1
-            if x + 1 < width and maze[y][x + 1] != 1 and (x + 1, y) not in dead_ends:
-                active_exits += 1
-            if y + 1 < height and maze[y + 1][x] != 1 and (x, y + 1) not in dead_ends:
-                active_exits += 1
-            if x > 0 and maze[y][x - 1] != 1 and (x - 1, y) not in dead_ends:
-                active_exits += 1
+            # Rebuild cached row views only when y changes (horizontal moves reuse them)
+            if y != cur_y:
+                cur_y = y
+                row = maze[y]
+                up_row = maze[y - 1] if y > 0 else None
+                down_row = maze[y + 1] if y + 1 < height else None
 
-            if active_exits <= 1 and (x, y) != (sx, sy):
-                dead_ends.add((x, y))
+            # Single-pass neighbor checks (4 absolute directions: N, E, S, W)
+            n_open = up_row is not None and up_row[x] != 1
+            e_open = x + 1 < width and row[x + 1] != 1
+            s_open = down_row is not None and down_row[x] != 1
+            w_open = x > 0 and row[x - 1] != 1
 
-            curr_dist = hypot(ex - x, ey - y)
+            # Apply dead-end filtering
+            oN = n_open and not dead_get(x, y - 1)
+            oE = e_open and not dead_get(x + 1, y)
+            oS = s_open and not dead_get(x, y + 1)
+            oW = w_open and not dead_get(x - 1, y)
+
+            # Mark dead ends (cells with <= 1 open exit, excluding start)
+            if (oN + oE + oS + oW) <= DEAD_END_THRESH and (x, y) != (sx, sy):
+                dead_set(x, y)
+
+            # Squared Euclidean distance to goal (avoids sqrt, preserves ordering)
+            dx = ex - x
+            dy = ey - y
+            curr_dist = dx * dx + dy * dy
+
+            # Relative directions: left, forward, right from current facing
             d_left = (facing - 1) & 3
             d_right = (facing + 1) & 3
 
-            lx, ly = x + DIRS[d_left][0], y + DIRS[d_left][1]
-            fx, fy = x + DIRS[facing][0], y + DIRS[facing][1]
-            rx, ry = x + DIRS[d_right][0], y + DIRS[d_right][1]
+            # Map absolute openings to relative (left, forward, right)
+            open_arr = (oN, oE, oS, oW)      # dead-end filtered
+            raw_arr = (n_open, e_open, s_open, w_open)  # raw (walls only)
 
-            raw_o0 = 0 <= lx < width and 0 <= ly < height and maze[ly][lx] != 1
-            raw_o1 = 0 <= fx < width and 0 <= fy < height and maze[fy][fx] != 1
-            raw_o2 = 0 <= rx < width and 0 <= ry < height and maze[ry][rx] != 1
-
-            o0 = raw_o0 and (lx, ly) not in dead_ends
-            o1 = raw_o1 and (fx, fy) not in dead_ends
-            o2 = raw_o2 and (rx, ry) not in dead_ends
-
+            o0 = open_arr[d_left]
+            o1 = open_arr[facing]
+            o2 = open_arr[d_right]
+            # Fallback to raw if all relative directions blocked by dead-end filter
             if not (o0 or o1 or o2):
-                o0, o1, o2 = raw_o0, raw_o1, raw_o2
+                o0 = raw_arr[d_left]
+                o1 = raw_arr[facing]
+                o2 = raw_arr[d_right]
 
+            # Compute goal gradient and visit penalty for each open relative direction
             if o0:
-                g0 = max(-1.0, min(1.0, curr_dist - hypot(ex - lx, ey - ly)))
-                p0 = float(visit_counts.get((lx, ly), 0)) * 2.5
+                lx = x + DIRS_X[d_left]
+                ly = y + DIRS_Y[d_left]
+                ndx = ex - lx
+                ndy = ey - ly
+                # Goal score: distance reduction (clamped to [-1, 1])
+                g0 = curr_dist - (ndx * ndx + ndy * ndy)
+                if g0 > 1.0:
+                    g0 = 1.0
+                elif g0 < -1.0:
+                    g0 = -1.0
+                p0 = visit_get(lx, ly) * VISIT_WEIGHT
             else:
                 g0 = p0 = 0.0
 
             if o1:
-                g1 = max(-1.0, min(1.0, curr_dist - hypot(ex - fx, ey - fy)))
-                p1 = float(visit_counts.get((fx, fy), 0)) * 2.5
+                fx = x + DIRS_X[facing]
+                fy = y + DIRS_Y[facing]
+                ndx = ex - fx
+                ndy = ey - fy
+                g1 = curr_dist - (ndx * ndx + ndy * ndy)
+                if g1 > 1.0:
+                    g1 = 1.0
+                elif g1 < -1.0:
+                    g1 = -1.0
+                p1 = visit_get(fx, fy) * VISIT_WEIGHT
             else:
                 g1 = p1 = 0.0
 
             if o2:
-                g2 = max(-1.0, min(1.0, curr_dist - hypot(ex - rx, ey - ry)))
-                p2 = float(visit_counts.get((rx, ry), 0)) * 2.5
+                rx = x + DIRS_X[d_right]
+                ry = y + DIRS_Y[d_right]
+                ndx = ex - rx
+                ndy = ey - ry
+                g2 = curr_dist - (ndx * ndx + ndy * ndy)
+                if g2 > 1.0:
+                    g2 = 1.0
+                elif g2 < -1.0:
+                    g2 = -1.0
+                p2 = visit_get(rx, ry) * VISIT_WEIGHT
             else:
                 g2 = p2 = 0.0
 
-            chosen_turn, neural_ops = fly_brain.decide_turn((o0, o1, o2), (g0, g1, g2), (p0, p1, p2))
+            # Run neural decision circuit
+            chosen_turn, neural_ops = decide_turn_inline(o0, o1, o2, g0, g1, g2, p0, p1, p2)
             result.operations += neural_ops + 3
 
+            # Update facing and position
             facing = (facing + chosen_turn) & 3
-            dx, dy = DIRS[facing]
-            x += dx
-            y += dy
+            x += DIRS_X[facing]
+            y += DIRS_Y[facing]
 
-            pos = (x, y)
-            path.append(pos)
+            # Record path
+            path_x[path_len] = x
+            path_y[path_len] = y
+            path_len += 1
             result.record_search(x, y)
-            visit_counts[pos] = visit_counts.get(pos, 0) + 1
+            visit_inc(x, y)
 
-        result.set_solution_path(path)
+        # Pack final path into bitfield for SolverResult
+        path_packed = array('I', [0]) * ((total_cells + 31) >> 5)
+        for i in range(path_len):
+            px = path_x[i]
+            py = path_y[i]
+            pidx = py * width + px
+            path_packed[pidx >> 5] |= (1 << (pidx & 31))
+        result.path_packed = path_packed
+        result.steps = path_len - 1 if path_len > 0 else 0
+
         return result
 
 
