@@ -1,3 +1,7 @@
+# Left-Wall Follower
+# A maze-navigation heuristic: keep your left hand on the wall at all times.
+# At each cell it tries, in order, to turn left, go straight, turn right, then
+# reverse. This works for simply-connected mazes (no isolated wall loops).
 import json
 import sys
 from pathlib import Path

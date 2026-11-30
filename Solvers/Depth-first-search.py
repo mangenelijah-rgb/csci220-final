@@ -1,3 +1,7 @@
+# Depth-First Search (DFS)
+# Explores the maze using a LIFO stack. It follows one branch as deep as it can
+# before backtracking, so it dives to the end quickly but does NOT guarantee the
+# shortest path.
 import json
 import sys
 from pathlib import Path
@@ -30,14 +34,15 @@ def solve_dfs(
         chunk_size=chunk_size,
     ) as result:
         stack = [start]
-        came_from = {start: None}
+        came_from = {start: None}  # Tracks each cell's predecessor to rebuild the path
 
         while stack:
-            x, y = stack.pop()
+            x, y = stack.pop()  # Pop from the end -> depth-first order
             result.operations += 1
             result.record_search(x, y)
 
             if (x, y) == end:
+                # Walk came_from backwards from the end to reconstruct the path
                 path = []
                 curr = (x, y)
                 while curr is not None:
@@ -52,6 +57,7 @@ def solve_dfs(
                 result.operations += 1
                 nx, ny = x + dx, y + dy
 
+                # Only push in-bounds, non-wall cells not yet discovered
                 if 0 <= nx < width and 0 <= ny < height:
                     if maze[ny][nx] != 1 and (nx, ny) not in came_from:
                         came_from[(nx, ny)] = (x, y)

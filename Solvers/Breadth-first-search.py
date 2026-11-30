@@ -1,3 +1,7 @@
+# Breadth-First Search (BFS)
+# Explores the maze level by level using a FIFO queue. It visits all cells at
+# distance 1 from the start, then distance 2, and so on, which guarantees the
+# first time the end is reached the path found is the shortest possible.
 import json
 import sys
 from collections import deque
@@ -26,14 +30,15 @@ def solve_bfs(maze, output_dir: str | Path = "results", chunk_size: int = 50_000
         chunk_size=chunk_size,
     ) as result:
         queue = deque([start])
-        came_from = {start: None}
+        came_from = {start: None}  # Tracks each cell's predecessor to rebuild the path
 
         while queue:
-            x, y = queue.popleft()
+            x, y = queue.popleft()  # Pop from the front -> breadth-first order
             result.operations += 1
             result.record_search(x, y)  # Automatically spills to a new JSON every 50,000 cells
 
             if (x, y) == end:
+                # Walk came_from backwards from the end to reconstruct the path
                 path = []
                 curr = (x, y)
                 while curr is not None:
@@ -48,6 +53,7 @@ def solve_bfs(maze, output_dir: str | Path = "results", chunk_size: int = 50_000
                 result.operations += 1
                 nx, ny = x + dx, y + dy
 
+                # Only enqueue in-bounds, non-wall cells not yet discovered
                 if 0 <= nx < width and 0 <= ny < height:
                     if maze[ny][nx] != 1 and (nx, ny) not in came_from:
                         came_from[(nx, ny)] = (x, y)

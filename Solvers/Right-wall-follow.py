@@ -1,3 +1,7 @@
+# Right-Wall Follower
+# Mirror image of the left-wall follower: keep your right hand on the wall.
+# At each cell it tries, in order, to turn right, go straight, turn left, then
+# reverse. This works for simply-connected mazes (no isolated wall loops).
 import json
 import sys
 from pathlib import Path
