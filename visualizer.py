@@ -78,36 +78,82 @@ def run_visualizer(maze: BitMaze, solver_results: list[SolverResult]):
     driver = pygame.display.get_driver()
     print(f"Pygame initialized using video driver: {driver}")
 
-    # Layout dimensions
+    # HUD stays fixed; the maze board scales into whatever is left.
     top_hud_height = 64
     bottom_bar_height = 56
-    max_board_w, max_board_h = 1200, 780
-    cell_size = max(1, min(max_board_w // maze.width, max_board_h // maze.height))
 
-    win_w = max(820, maze.width * cell_size)
-    win_h = maze.height * cell_size + top_hud_height + bottom_bar_height
+    desktop_sizes = pygame.display.get_desktop_sizes()
+    if desktop_sizes:
+        desktop_w, desktop_h = desktop_sizes[0]
+    else:
+        info = pygame.display.Info()
+        desktop_w = info.current_w or 1280
+        desktop_h = info.current_h or 800
 
-    screen = pygame.display.set_mode((win_w, win_h))
+    # Leave room for the title bar and taskbar, and never open larger than the screen.
+    max_w = min(desktop_w, max(320, desktop_w - 48))
+    max_h = min(desktop_h, max(240, desktop_h - 96))
+    board_max_h = max(1, max_h - top_hud_height - bottom_bar_height)
+    ideal_cell = 22
+    cell = min(ideal_cell, max_w / maze.width, board_max_h / maze.height)
+    win_w = min(max_w, max(min(640, max_w), int(maze.width * cell)))
+    win_h = min(max_h, max(min(480, max_h), int(maze.height * cell) + top_hud_height + bottom_bar_height))
+
+    screen = pygame.display.set_mode((win_w, win_h), pygame.RESIZABLE)
     pygame.display.set_caption("Maze Algorithm Visualizer")
     pygame.event.pump()
 
     font = pygame.font.SysFont("consolas", 16, bold=True)
     small_font = pygame.font.SysFont("consolas", 13, bold=True)
-    marker_font = pygame.font.SysFont("consolas", max(10, min(20, cell_size)), bold=True)
     clock = pygame.time.Clock()
 
-    # Pre-render the base maze surface
-    base_maze_surf = pygame.Surface((maze.width * cell_size, maze.height * cell_size))
-    for y in range(maze.height):
-        for x in range(maze.width):
-            color = WALL_COLOR if maze[y][x] == 1 else PATH_OPEN_COLOR
-            pygame.draw.rect(
-                base_maze_surf, color, (x * cell_size, y * cell_size, cell_size, cell_size)
-            )
+    # One pixel per cell. The board is scaled to the window at draw time,
+    # so large mazes shrink to fit and the window can be dragged to any size.
+    base_maze_surf = pygame.Surface((maze.width, maze.height))
+    pixels = pygame.PixelArray(base_maze_surf)
+    try:
+        wall_px = base_maze_surf.map_rgb(WALL_COLOR)
+        open_px = base_maze_surf.map_rgb(PATH_OPEN_COLOR)
+        for y in range(maze.height):
+            row = maze[y]
+            for x in range(maze.width):
+                pixels[x, y] = wall_px if row[x] == 1 else open_px
+    finally:
+        pixels.close()
 
-    # Dynamic blue cursor size
-    cursor_size = max(18, int(cell_size * 1.8))
-    marker_size = max(22, int(cell_size * 2.0))
+    board_dest = pygame.Rect(0, 0, 1, 1)
+    slider_rect = pygame.Rect(0, 0, 1, 1)
+    scale_x = 1.0
+    scale_y = 1.0
+    slider_margin_x = 30
+
+    def apply_layout(width: int, height: int):
+        nonlocal win_w, win_h, board_dest, slider_rect, scale_x, scale_y
+        win_w = max(1, width)
+        win_h = max(1, height)
+        avail_h = max(1, win_h - top_hud_height - bottom_bar_height)
+        fit = min(win_w / maze.width, avail_h / maze.height)
+        disp_w = max(1, min(win_w, int(maze.width * fit)))
+        disp_h = max(1, min(avail_h, int(maze.height * fit)))
+        board_dest = pygame.Rect(
+            (win_w - disp_w) // 2,
+            top_hud_height + (avail_h - disp_h) // 2,
+            disp_w,
+            disp_h,
+        )
+        scale_x = disp_w / maze.width
+        scale_y = disp_h / maze.height
+        slider_w = max(10, win_w - slider_margin_x * 2)
+        slider_y = min(win_h - 14, win_h - bottom_bar_height + 12)
+        slider_rect.update(slider_margin_x, max(0, slider_y), slider_w, 10)
+
+    def cell_center(cell_x: int, cell_y: int) -> tuple[int, int]:
+        return (
+            int(board_dest.x + (cell_x + 0.5) * scale_x),
+            int(board_dest.y + (cell_y + 0.5) * scale_y),
+        )
+
+    apply_layout(win_w, win_h)
 
     history_cache: dict[int, tuple[array.array, array.array]] = {}
 
@@ -115,13 +161,10 @@ def run_visualizer(maze: BitMaze, solver_results: list[SolverResult]):
     steps_per_frame = max(1, (maze.width * maze.height) // 500)
     paused = False
     dragging_slider = False
-
-    # Slider geometry
-    slider_margin_x = 30
-    slider_w = win_w - (slider_margin_x * 2)
-    slider_h = 10
-    slider_y = top_hud_height + (maze.height * cell_size) + 14
-    slider_rect = pygame.Rect(slider_margin_x, slider_y, slider_w, slider_h)
+    marker_label_px = 0
+    marker_font = font
+    start_label = font.render("S", True, (0, 0, 0))
+    end_label = font.render("E", True, (255, 255, 255))
 
     def get_algo_data(index: int):
         res = solver_results[index]
@@ -143,19 +186,20 @@ def run_visualizer(maze: BitMaze, solver_results: list[SolverResult]):
             rendered_step = 0
 
         stamp_limit = max(0, target - 1)
-        for i in range(rendered_step, stamp_limit):
-            px, py = hist_x[i], hist_y[i]
-            perm_color = VISITED_ON_PATH if curr_res.is_on_path(px, py) else VISITED_OFF_PATH
-            pygame.draw.rect(
-                board_surf, perm_color, (px * cell_size, py * cell_size, cell_size, cell_size)
-            )
-
-        if target == total_steps and total_steps > 0 and rendered_step < total_steps:
-            px, py = hist_x[total_steps - 1], hist_y[total_steps - 1]
-            perm_color = VISITED_ON_PATH if curr_res.is_on_path(px, py) else VISITED_OFF_PATH
-            pygame.draw.rect(
-                board_surf, perm_color, (px * cell_size, py * cell_size, cell_size, cell_size)
-            )
+        paint_last = target == total_steps and total_steps > 0 and rendered_step < total_steps
+        if stamp_limit > rendered_step or paint_last:
+            visited = pygame.PixelArray(board_surf)
+            try:
+                on_px = board_surf.map_rgb(VISITED_ON_PATH)
+                off_px = board_surf.map_rgb(VISITED_OFF_PATH)
+                for i in range(rendered_step, stamp_limit):
+                    px, py = hist_x[i], hist_y[i]
+                    visited[px, py] = on_px if curr_res.is_on_path(px, py) else off_px
+                if paint_last:
+                    px, py = hist_x[total_steps - 1], hist_y[total_steps - 1]
+                    visited[px, py] = on_px if curr_res.is_on_path(px, py) else off_px
+            finally:
+                visited.close()
 
         rendered_step = stamp_limit if target < total_steps else total_steps
 
@@ -184,6 +228,10 @@ def run_visualizer(maze: BitMaze, solver_results: list[SolverResult]):
 
             elif event.type == pygame.MOUSEMOTION and dragging_slider:
                 scrub_from_mouse(event.pos[0])
+
+            elif event.type == pygame.VIDEORESIZE:
+                resize = getattr(event, "size", (event.w, event.h))
+                apply_layout(resize[0], resize[1])
 
             elif event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_ESCAPE:
@@ -219,46 +267,49 @@ def run_visualizer(maze: BitMaze, solver_results: list[SolverResult]):
 
         sync_board_to_step(target_step)
 
+        # Window size can change from the resize event or the window manager.
+        current_w, current_h = screen.get_size()
+        if current_w != win_w or current_h != win_h:
+            apply_layout(current_w, current_h)
+
+        cell_px = min(scale_x, scale_y)
+        marker_size = max(8, min(28, int(cell_px * 2.0)))
+        cursor_size = max(6, min(24, int(cell_px * 1.8)))
+
         # --- Rendering ---
         screen.fill(BG_COLOR)
-        board_x_offset = (win_w - board_surf.get_width()) // 2
-        screen.blit(board_surf, (board_x_offset, top_hud_height))
+        scaled_board = pygame.transform.scale(board_surf, board_dest.size)
+        screen.blit(scaled_board, board_dest.topleft)
 
         # Draw Start (S) and End (E) markers
         sx, sy = maze.start
         ex, ey = maze.end
 
-        start_rect = pygame.Rect(
-            board_x_offset + sx * cell_size + (cell_size - marker_size) // 2,
-            top_hud_height + sy * cell_size + (cell_size - marker_size) // 2,
-            marker_size,
-            marker_size,
-        )
-        end_rect = pygame.Rect(
-            board_x_offset + ex * cell_size + (cell_size - marker_size) // 2,
-            top_hud_height + ey * cell_size + (cell_size - marker_size) // 2,
-            marker_size,
-            marker_size,
-        )
+        start_rect = pygame.Rect(0, 0, marker_size, marker_size)
+        end_rect = pygame.Rect(0, 0, marker_size, marker_size)
+        start_rect.center = cell_center(sx, sy)
+        end_rect.center = cell_center(ex, ey)
 
         pygame.draw.rect(screen, START_COLOR, start_rect)
         pygame.draw.rect(screen, (0, 0, 0), start_rect, 1)
         pygame.draw.rect(screen, END_COLOR, end_rect)
         pygame.draw.rect(screen, (255, 255, 255), end_rect, 1)
 
-        if cell_size >= 10:
-            s_lbl = marker_font.render("S", True, (0, 0, 0))
-            e_lbl = marker_font.render("E", True, (255, 255, 255))
-            screen.blit(s_lbl, s_lbl.get_rect(center=start_rect.center))
-            screen.blit(e_lbl, e_lbl.get_rect(center=end_rect.center))
+        if cell_px >= 10 and marker_size >= 12:
+            label_px = max(10, min(20, marker_size - 4))
+            if label_px != marker_label_px:
+                marker_label_px = label_px
+                marker_font = pygame.font.SysFont("consolas", label_px, bold=True)
+                start_label = marker_font.render("S", True, (0, 0, 0))
+                end_label = marker_font.render("E", True, (255, 255, 255))
+            screen.blit(start_label, start_label.get_rect(center=start_rect.center))
+            screen.blit(end_label, end_label.get_rect(center=end_rect.center))
 
         # Draw dynamically scaled Blue cursor at current search head
         if 0 < target_step <= total_steps:
             cx, cy = hist_x[target_step - 1], hist_y[target_step - 1]
-            center_x = board_x_offset + cx * cell_size + cell_size // 2
-            center_y = top_hud_height + cy * cell_size + cell_size // 2
             cursor_rect = pygame.Rect(0, 0, cursor_size, cursor_size)
-            cursor_rect.center = (center_x, center_y)
+            cursor_rect.center = cell_center(cx, cy)
 
             pygame.draw.rect(screen, CURRENT_POS_COLOR, cursor_rect)
             pygame.draw.rect(screen, (255, 255, 255), cursor_rect, 1)
@@ -279,7 +330,9 @@ def run_visualizer(maze: BitMaze, solver_results: list[SolverResult]):
         pct_text = small_font.render(f"Timeline: {progress * 100:5.1f}%  (Drag bar or , / .)", True, (180, 180, 190))
         legend_text = small_font.render("S=Start  E=End  Blue=Current  Green=Solution  Red=Explored", True, (180, 180, 190))
         screen.blit(pct_text, (slider_rect.x, slider_rect.bottom + 8))
-        screen.blit(legend_text, (win_w - legend_text.get_width() - slider_margin_x, slider_rect.bottom + 8))
+        legend_x = win_w - legend_text.get_width() - slider_margin_x
+        if legend_x > slider_rect.x + pct_text.get_width() + 12:
+            screen.blit(legend_text, (legend_x, slider_rect.bottom + 8))
 
         # Render Top HUD text
         finished = target_step >= total_steps
