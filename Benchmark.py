@@ -1,4 +1,7 @@
 import importlib.util
+import json
+import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -54,7 +57,10 @@ if __name__ == "__main__":
         print(f"Error: {maze_file} not found.")
         sys.exit(1)
 
-    maze = BitMaze.from_json(maze_file)
+    with open(maze_file, "r") as f:
+        maze_meta = json.load(f)
+    maze_w = maze_meta["w"]
+    maze_h = maze_meta["h"]
 
     solvers = [
         ("Breadth-First Search (BFS)",      "Breadth-first-search.py",           "solve_bfs",        "bfs"),
@@ -64,44 +70,105 @@ if __name__ == "__main__":
         ("Lobotomized Fruit Fly (Shadow)",  "Labotomized-fruit-fly-Shadow.py", "solve_fruitfly",   "fruitfly"),
     ]
 
+    SOLVER_RUN_CODE = r'''
+import importlib.util
+import json
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+from c_package.c_maze import BitMaze
+
+project_root = Path(sys.argv[1])
+run_dir = Path(sys.argv[2])
+filename = sys.argv[3]
+func_name = sys.argv[4]
+subdir = sys.argv[5]
+chunk_size = int(sys.argv[6])
+
+maze = BitMaze.from_json(run_dir / "maze.json")
+
+spec = importlib.util.spec_from_file_location(filename[:-3], project_root / "Solvers" / filename)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+solve_fn = getattr(module, func_name)
+
+solver_out_dir = run_dir / "results" / subdir
+
+start_time = time.perf_counter()
+res = solve_fn(maze, output_dir=solver_out_dir, chunk_size=chunk_size)
+elapsed_ms = (time.perf_counter() - start_time) * 1000
+
+summary = {
+    "steps": res.steps,
+    "operations": res.operations,
+    "searched_count": res.searched_count,
+    "chunks": len(res._chunk_files),
+    "time_ms": elapsed_ms,
+    "ok": True,
+}
+print(json.dumps(summary))
+sys.exit(0)
+'''
+
     results = []
     print(f"Run directory: {run_dir}")
-    print(f"Running {len(solvers)} solvers on {maze.width}x{maze.height} maze...\n")
+    print(f"Running {len(solvers)} solvers on {maze_w}x{maze_h} maze...\n")
 
     for idx, (label, filename, func_name, subdir) in enumerate(solvers, start=1):
         try:
-            mod = load_solver_module(filename)
-            solve_fn = getattr(mod, func_name)
-
-            solver_out_dir = results_dir / subdir
-
-            start_time = time.perf_counter()
-            solver_res: SolverResult = solve_fn(
-                maze,
-                output_dir=solver_out_dir,
-                chunk_size=CHUNK_SIZE,
+            proc = subprocess.run(
+                [
+                    sys.executable, "-c", SOLVER_RUN_CODE,
+                    str(PROJECT_ROOT), str(run_dir), filename, func_name, subdir, str(CHUNK_SIZE),
+                ],
+                capture_output=True,
+                text=True,
             )
-            elapsed_ms = (time.perf_counter() - start_time) * 1000
 
-            steps = solver_res.steps if solver_res.steps > 0 else float("inf")
-            results.append({
-                "name": label,
-                "steps": steps,
-                "operations": solver_res.operations,
-                "searched": solver_res.searched_count,
-                "chunks": len(solver_res._chunk_files),
-                "time_ms": elapsed_ms,
-            })
-
-            print("=" * 65)
-            print(f"{idx}. {label}")
-            print("=" * 65)
-            #print_solved_maze(maze, solver_res)
-            print(
-                f"\nSteps: {steps} | Operations: {solver_res.operations} | "
-                f"Searched: {solver_res.searched_count} ({len(solver_res._chunk_files)} JSON chunks) | "
-                f"Time: {elapsed_ms:.3f} ms\n"
-            )
+            if proc.returncode == 0:
+                summary = json.loads(proc.stdout.strip().splitlines()[-1])
+                steps = summary["steps"] if summary["steps"] > 0 else float("inf")
+                results.append({
+                    "name": label,
+                    "steps": steps,
+                    "operations": summary["operations"],
+                    "searched": summary["searched_count"],
+                    "chunks": summary["chunks"],
+                    "time_ms": summary["time_ms"],
+                })
+                print("=" * 65)
+                print(f"{idx}. {label}")
+                print("=" * 65)
+                print(
+                    f"\nSteps: {steps} | Operations: {summary['operations']} | "
+                    f"Searched: {summary['searched_count']} ({summary['chunks']} JSON chunks) | "
+                    f"Time: {summary['time_ms']:.3f} ms\n"
+                )
+            elif proc.returncode < 0:
+                signum = -proc.returncode
+                try:
+                    sig_name = signal.Signals(signum).name
+                except (ValueError, AttributeError):
+                    sig_name = str(signum)
+                print(
+                    f"[Memory] {label} terminated (signal {sig_name}, likely out of memory). "
+                    f"Skipping to protect the host process.\n"
+                )
+                results.append({
+                    "name": label,
+                    "steps": float("inf"),
+                    "operations": 0,
+                    "searched": 0,
+                    "chunks": "OOM",
+                    "time_ms": 0.0,
+                })
+            else:
+                print(
+                    f"[Error] {label} failed (exit {proc.returncode}): "
+                    f"{proc.stderr.strip()}\n"
+                )
 
         except Exception as e:
             print(f"[Warning] Skipped {label}: {e}\n")
@@ -109,11 +176,11 @@ if __name__ == "__main__":
     results.sort(key=lambda r: (r["steps"], r["operations"]))
 
     print("=" * 86)
-    print(f"FINAL RANKED LEADERBOARD ({maze.width}x{maze.height} Maze)")
+    print(f"FINAL RANKED LEADERBOARD ({maze_w}x{maze_h} Maze)")
     print("=" * 86)
     header = (
         f"{'Rank':<6} {'Algorithm':<32} {'Steps':<10} "
-        f"{'Operations':<14} {'Searched':<12} {'Time (ms)':<10}"
+        f"{'Operations':<14} {'Searched':<12} {'Chunks':<8} {'Time (ms)':<10}"
     )
     print(header)
     print("-" * len(header))
@@ -121,5 +188,5 @@ if __name__ == "__main__":
     for rank, r in enumerate(results, start=1):
         print(
             f"#{rank:<5} {r['name']:<32} {r['steps']:<10} "
-            f"{r['operations']:<14} {r['searched']:<12} {r['time_ms']:.3f}"
+            f"{r['operations']:<14} {r['searched']:<12} {r['chunks']:<8} {r['time_ms']:.3f}"
         )
